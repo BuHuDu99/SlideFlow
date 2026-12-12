@@ -16,13 +16,23 @@ from PIL import Image
 
 import app_update
 from app_version import APP_VERSION
+from ecademy_download import ATTACHMENT_ONLY, DOWNLOAD_INSTRUCTIONS, download_ecademy_video
+from ecademy_extractor import (
+    ECADEMY_PLAY_INSTRUCTIONS, ECADEMY_WAIT_MESSAGE, EcademySlideExtractor,
+    EcademyTranscriptExtractor, ecademy_conference_id,
+)
+from local_video_extractor import VIDEO_FORMATS, LocalVideoSlideExtractor, LocalVideoTranscriptExtractor, local_video_path
 from update_dialog import UpdateProgressDialog
+from macos_window import blend_titlebar
 
 from online_extractor import ExtractionResult, OnlineSlideExtractor, PlaylistResult, PlaylistVideo, parse_end_time, normalize_end_time
 from slide_history import SlideHistoryStore
 from slide_queue import SequentialSlideQueue, SlideQueueJob
 from slideflow_ipc import LocalIPCServer
-from transcript_extractor import AudioTranscriptBatchExtractor, TranscriptBatchExtractor, TranscriptBatchResult
+from transcript_extractor import (
+    AudioTranscriptBatchExtractor, LoiVietTranscriptBatchExtractor,
+    TranscriptBatchExtractor, TranscriptBatchResult, YouTubeCaptionExtractor,
+)
 
 
 ctk.set_appearance_mode("dark")
@@ -148,6 +158,7 @@ class SlideFlowApp(ctk.CTk):
         self.update_checking = False
         self.update_installing = False
         self.build_ui()
+        self.after_idle(lambda: blend_titlebar(self.title(), self.BG))
         self.bind("<Return>", self.start_from_keyboard)
         self.bind("<Escape>", lambda _event: self.cancel_extraction())
         self.install_scroll_bindings()
@@ -370,6 +381,19 @@ class SlideFlowApp(ctk.CTk):
         )
         self.transcript_check.grid(row=1, column=0, sticky="w")
 
+        self.audio_engine = ctk.CTkOptionMenu(
+            transcript_group, values=["Whisper", "Qwen (Phụ đề Việt)"],
+            height=32, corner_radius=8, fg_color=self.SURFACE,
+            button_color=self.SURFACE_HOVER, button_hover_color=self.SURFACE_PRESSED,
+            text_color=self.TEXT, dropdown_fg_color=self.SURFACE,
+            dropdown_hover_color=self.SURFACE_HOVER, dropdown_text_color=self.TEXT,
+        )
+        ctk.CTkLabel(
+            transcript_group, text="Bộ nhận dạng khi chép âm thanh",
+            text_color=self.MUTED, font=ctk.CTkFont(size=11), anchor="w",
+        ).grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        self.audio_engine.grid(row=3, column=0, sticky="ew")
+
         save_group = ctk.CTkFrame(sidebar, fg_color="transparent")
         save_group.grid(row=7, column=0, sticky="sew", padx=self.SIDEBAR_PAD, pady=(0, 14))
         save_group.grid_columnconfigure((0, 1), weight=1)
@@ -555,7 +579,7 @@ class SlideFlowApp(ctk.CTk):
         header.grid(row=0, column=0, sticky="ew", padx=(28, 32), pady=(24, 20))
         header.grid_columnconfigure(0, weight=1)
         ctk.CTkLabel(
-            header, text="Tạo slide từ YouTube", anchor="w",
+            header, text="Tạo slide từ video", anchor="w",
             text_color=self.TEXT, font=ctk.CTkFont(size=23, weight="bold"),
         ).grid(row=0, column=0, sticky="w")
 
@@ -572,7 +596,7 @@ class SlideFlowApp(ctk.CTk):
         self.url_entry = ctk.CTkEntry(
             link_row, height=44, corner_radius=8, border_width=1,
             border_color=self.BORDER, fg_color=self.INPUT_BG,
-            text_color=self.TEXT, placeholder_text="Dán liên kết video hoặc playlist…",
+            text_color=self.TEXT, placeholder_text="Dán liên kết YouTube, Ecademy hoặc chọn tệp video…",
             placeholder_text_color=self.PLACEHOLDER, font=ctk.CTkFont(size=14),
         )
         self.url_entry.grid(row=0, column=0, sticky="ew")
@@ -581,6 +605,12 @@ class SlideFlowApp(ctk.CTk):
             fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
             text_color=self.TEXT, font=ctk.CTkFont(size=13), command=self.paste_url,
         ).grid(row=0, column=1, padx=(8, 0))
+        self.video_file_button = ctk.CTkButton(
+            link_row, text="Tệp video…", width=96, height=44, corner_radius=8,
+            fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+            text_color=self.TEXT, font=ctk.CTkFont(size=13), command=self.choose_video_file,
+        )
+        self.video_file_button.grid(row=0, column=2, padx=(8, 0))
 
         range_row = ctk.CTkFrame(composer, fg_color="transparent")
         range_row.grid(row=1, column=0, sticky="ew", padx=16, pady=(10, 0))
@@ -620,6 +650,11 @@ class SlideFlowApp(ctk.CTk):
             command=lambda: self.start_transcripts(audio=True), **secondary,
         )
         self.audio_script_button.grid(row=0, column=1, sticky="w", padx=(4, 0))
+        self.download_button = ctk.CTkButton(
+            actions, text="Tải video", width=94,
+            command=self.start_ecademy_download, **secondary,
+        )
+        self.download_button.grid(row=0, column=2, sticky="w", padx=(4, 0))
         self.start_button = ctk.CTkButton(
             actions, text="Tạo slide", width=138, height=38, corner_radius=8,
             fg_color=self.ORANGE, hover_color=self.ORANGE_HOVER,
@@ -951,6 +986,17 @@ class SlideFlowApp(ctk.CTk):
             self.output_var.set(selected)
             self.refresh_output_button()
 
+    def choose_video_file(self) -> None:
+        selected = filedialog.askopenfilename(
+            title="Chọn tệp video đã tải về",
+            initialdir=str(Path.home() / "Downloads"),
+            filetypes=[("Video", tuple(f"*{suffix}" for suffix in VIDEO_FORMATS))],
+        )
+        if selected:
+            self.url_entry.delete(0, "end")
+            self.url_entry.insert(0, selected)
+            self.url_entry.focus_set()
+
     @staticmethod
     def history_time_label(timestamp: float, now: datetime | None = None) -> str:
         moment = datetime.fromtimestamp(timestamp)
@@ -1169,7 +1215,10 @@ class SlideFlowApp(ctk.CTk):
 
     @staticmethod
     def valid_url(value: str) -> bool:
-        parsed = urlparse(value)
+        try:
+            parsed = urlparse(value)
+        except ValueError:
+            return False
         host = (parsed.hostname or "").lower()
         return parsed.scheme in {"http", "https"} and host in {
             "youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be", "music.youtube.com"
@@ -1215,12 +1264,23 @@ class SlideFlowApp(ctk.CTk):
     def handle_extension_message(self, message: dict) -> dict:
         action = str(message.get("action") or "")
         url = str(message.get("url") or "").strip()
-        if action not in {"enqueue", "playlist"}:
+        if action not in {"enqueue", "playlist", "captions"}:
             return {"ok": False, "error": "Yêu cầu từ extension không được hỗ trợ."}
         if not self.valid_url(url):
             return {"ok": False, "error": "Extension không gửi một liên kết YouTube hợp lệ."}
         if self.stopping_slide_queue:
             return {"ok": False, "error": "SlideFlow đang dừng hàng chờ; hãy thử lại sau."}
+
+        if action == "captions":
+            if self.worker_running or self.update_installing:
+                return {"ok": False, "error": "SlideFlow đang xử lý tác vụ khác. Hãy thử lại khi hoàn tất."}
+            self.show_window()
+            self.url_entry.delete(0, "end")
+            self.url_entry.insert(0, url)
+            self.start_transcripts()
+            if not self.worker_running:
+                return {"ok": False, "error": "Chưa thể lấy phụ đề. Kiểm tra thông báo trong SlideFlow."}
+            return {"ok": True, "message": "SlideFlow đang lấy phụ đề YouTube."}
 
         output = self.output_var.get().strip()
         if not output:
@@ -1246,13 +1306,16 @@ class SlideFlowApp(ctk.CTk):
             raw_title,
             self.single_video_label(url),
         )
-        self.enqueue_slide_jobs([self.make_slide_job(url, display_title, output)])
+        self.enqueue_slide_jobs([self.make_slide_job(url, display_title, output, select_source=True)])
         return {
             "ok": True,
             "message": "Đã thêm video vào hàng chờ SlideFlow.",
         }
 
-    def make_slide_job(self, video_url: str, display_title: str, output: str, *, end_time_text: str | None = None) -> SlideQueueJob:
+    def make_slide_job(
+        self, video_url: str, display_title: str, output: str, *,
+        end_time_text: str | None = None, select_source: bool = False,
+    ) -> SlideQueueJob:
         interval, threshold = self.processing_settings(
             self.preset_var.get(),
             self.custom_interval_var.get(),
@@ -1268,10 +1331,15 @@ class SlideFlowApp(ctk.CTk):
             quality=int(self.quality_var.get().removesuffix("p")),
             save_transcript=self.transcript_var.get(),
             cookie_browser=self.COOKIE_BROWSER_OPTIONS[self.cookie_browser_var.get()],
+            select_source=select_source,
         )
 
     @staticmethod
     def single_video_label(url: str) -> str:
+        if path := local_video_path(url):
+            return OnlineSlideExtractor.safe_name(path.stem, "Video cục bộ")
+        if ecademy_conference_id(url):
+            return "Video hội thảo Ecademy"
         parsed = urlparse(url)
         video_id = (parse_qs(parsed.query).get("v") or [""])[0]
         if not video_id and (parsed.hostname or "").lower() == "youtu.be":
@@ -1283,13 +1351,16 @@ class SlideFlowApp(ctk.CTk):
             messagebox.showinfo("Cập nhật", "Đang cập nhật SlideFlow. Hãy đợi app khởi động lại.")
             return
         url = self.url_entry.get().strip()
-        if not self.valid_url(url):
-            messagebox.showerror("Liên kết chưa đúng", "Hãy nhập một liên kết YouTube hợp lệ.")
+        local = local_video_path(url) is not None
+        ecademy = ecademy_conference_id(url) is not None
+        if not (local or ecademy or self.valid_url(url)):
+            messagebox.showerror("Nguồn video chưa đúng", "Hãy chọn tệp video hoặc nhập liên kết YouTube hay Ecademy.")
             return
         if self.stopping_slide_queue:
             messagebox.showinfo("Đang dừng", "Hãy đợi tác vụ hiện tại dừng hẳn trước khi thêm video mới.")
             return
-        if not self.is_playlist_url(url):
+        playlist = not (local or ecademy) and self.is_playlist_url(url)
+        if not playlist:
             try:
                 self.normalize_time_field(self.end_time_var, self.end_time_entry, strict=True)
             except ValueError as error:
@@ -1300,7 +1371,7 @@ class SlideFlowApp(ctk.CTk):
         if output is None:
             return
 
-        if self.is_playlist_url(url):
+        if playlist:
             self.start_playlist_lookup(url, output)
             return
 
@@ -1606,7 +1677,7 @@ class SlideFlowApp(ctk.CTk):
         new_batch = (
             self.slide_jobs.active is None
             and not len(self.slide_jobs)
-            and (not self.worker_running or self.active_job_kind == "script")
+            and (not self.worker_running or self.active_job_kind != "slide")
         )
         if new_batch:
             self.slide_batch_total = 0
@@ -1631,6 +1702,9 @@ class SlideFlowApp(ctk.CTk):
         self.active_job_kind = "slide"
         self.cancel_event.clear()
         self.set_running(True)
+        if job.select_source:
+            self.url_entry.delete(0, "end")
+            self.url_entry.insert(0, job.video_url)
         self.set_progress(0.01)
         self.set_tone("running")
         self.status_label.configure(text="Đang chuẩn bị…")
@@ -1638,7 +1712,12 @@ class SlideFlowApp(ctk.CTk):
             text=f"{job.display_title} • còn {len(self.slide_jobs)} video trong hàng chờ."
         )
         self.refresh_slide_queue_card()
-        extractor = OnlineSlideExtractor(
+        extractor_class = OnlineSlideExtractor
+        if local_video_path(job.video_url):
+            extractor_class = LocalVideoSlideExtractor
+        elif ecademy_conference_id(job.video_url):
+            extractor_class = EcademySlideExtractor
+        extractor = extractor_class(
             video_url=job.video_url,
             output_dir=job.output_dir,
             interval=job.interval,
@@ -1646,57 +1725,127 @@ class SlideFlowApp(ctk.CTk):
             similarity_threshold=job.similarity_threshold,
             quality=job.quality,
             save_transcript=job.save_transcript,
-            cookie_browser=job.cookie_browser,
+            cookie_browser=job.cookie_browser if extractor_class is OnlineSlideExtractor else None,
             progress_callback=self.queue_progress,
             cancel_event=self.cancel_event,
         )
         threading.Thread(target=self.run_extraction, args=(extractor,), daemon=True).start()
+
+    def start_ecademy_download(self) -> None:
+        if self.worker_running or self.update_installing:
+            return
+        url = self.url_entry.get().strip()
+        if not ecademy_conference_id(url):
+            messagebox.showinfo("Tải video Ecademy", "Hãy dán liên kết hội thảo Ecademy vào ô nguồn video.")
+            return
+        destination = self.prepare_output_directory()
+        if destination is None:
+            return
+
+        self.active_job_kind = "download"
+        self.cancel_event.clear()
+        self.set_running(True)
+        self.result_card.grid_remove()
+        self.set_progress(0.01)
+        self.set_tone("running")
+        self.status_label.configure(text="Đang mở Ecademy…")
+        self.status_detail.configure(text=DOWNLOAD_INSTRUCTIONS)
+        threading.Thread(target=self.run_ecademy_download, args=(url, destination), daemon=True).start()
+
+    def run_ecademy_download(self, url: str, destination: str) -> None:
+        try:
+            path = download_ecademy_video(url, destination, self.queue_progress, self.cancel_event)
+        except InterruptedError:
+            self.after(0, self.finish_cancelled)
+        except Exception as error:
+            self.after(0, self.finish_error, str(error))
+        else:
+            self.after(0, self.finish_ecademy_download, path)
+
+    def finish_ecademy_download(self, path: Path) -> None:
+        self.set_running(False)
+        self.url_entry.delete(0, "end")
+        self.url_entry.insert(0, str(path))
+        self.set_tone("success")
+        self.set_progress(1)
+        self.status_label.configure(text="Đã tải và chọn tệp video")
+        self.status_detail.configure(text="Chọn Tạo slide, Lấy phụ đề hoặc Chép âm thanh để xử lý tệp.")
+        if len(self.slide_jobs):
+            self.after(0, self.start_next_slide_job)
 
     def start_transcripts(self, audio: bool = False) -> None:
         if self.update_installing:
             messagebox.showinfo("Cập nhật", "Đang cập nhật SlideFlow. Hãy đợi app khởi động lại.")
             return
         url = self.url_entry.get().strip()
-        if not self.valid_url(url):
-            messagebox.showerror("Liên kết chưa đúng", "Hãy nhập một liên kết YouTube hợp lệ.")
+        local = local_video_path(url) is not None
+        ecademy = ecademy_conference_id(url) is not None
+        if not (local or ecademy or self.valid_url(url)):
+            messagebox.showerror("Nguồn video chưa đúng", "Hãy chọn tệp video hoặc nhập liên kết YouTube hay Ecademy.")
             return
-        output = self.output_var.get().strip()
-        if not output:
-            messagebox.showerror("Thiếu nơi lưu", "Hãy chọn thư mục lưu kết quả.")
+        if ecademy and not audio:
+            self.show_progress_area()
+            self.set_progress(0)
+            self.set_tone("idle")
+            self.status_label.configure(text="Lấy phụ đề từ tab Ecademy đang mở")
+            self.status_detail.configure(
+                text="Trong Chrome đã đăng nhập, nhấp phải tiện ích SlideFlow và chọn Lấy phụ đề."
+            )
             return
-        try:
-            Path(output).expanduser().mkdir(parents=True, exist_ok=True)
-        except OSError as error:
-            messagebox.showerror("Không thể lưu", str(error))
+        output = self.prepare_output_directory()
+        if output is None:
             return
 
+        use_qwen = audio and self.audio_engine.get() == "Qwen (Phụ đề Việt)"
+        settings = dict(
+            video_url=url,
+            output_dir=output,
+            progress_callback=self.queue_progress,
+            cancel_event=self.cancel_event,
+        )
+        recognizer = None
+        if audio:
+            audio_class = LoiVietTranscriptBatchExtractor if use_qwen else AudioTranscriptBatchExtractor
+            recognizer = audio_class(
+                cookie_browser=None if local or ecademy else self.COOKIE_BROWSER_OPTIONS[self.cookie_browser_var.get()],
+                **settings,
+            )
+        if use_qwen:
+            assert recognizer is not None
+            try:
+                recognizer.prepare_recognizer()
+            except RuntimeError as error:
+                messagebox.showerror("Không thể dùng Qwen", str(error))
+                return
+        if local:
+            extractor = LocalVideoTranscriptExtractor(recognizer=recognizer, **settings)
+        elif ecademy:
+            extractor = EcademyTranscriptExtractor(recognizer=recognizer, **settings)
+        elif recognizer:
+            extractor = recognizer
+        else:
+            extractor = YouTubeCaptionExtractor(**settings)
+
         self.active_job_kind = "script"
+        self.audio_script_running = audio
         self.cancel_event.clear()
         self.set_running(True)
         self.result_card.grid_remove()
         self.set_progress(0.01)
         self.set_tone("running")
         self.status_label.configure(
-            text="Đang chuẩn bị chép từ âm thanh…" if audio else "Đang chuẩn bị lấy script…"
+            text="Đang chuẩn bị chép từ âm thanh…" if audio else "Đang chuẩn bị lấy phụ đề…"
         )
         self.status_detail.configure(
             text=(
+                ECADEMY_PLAY_INSTRUCTIONS if ecademy else
+                "SlideFlow đọc dữ liệu từ tệp video trên máy." if local else
+                "Dùng lại script đã có. Các video còn thiếu sẽ được chép bằng Qwen của Phụ đề Việt."
+                if use_qwen else
                 "Dùng lại script đã có; lần đầu tải mô hình Whisper khoảng 460 MB. "
                 "Tiến độ tải và số phút đã nhận dạng sẽ hiển thị tại đây."
-                if audio else (
-                    "Dùng lại script đã có; khi bị 429 sẽ thử phụ đề gốc qua client iOS, "
-                    "rồi proxy và website dự phòng. "
-                    "Chỉ gửi mã video công khai, không gửi cookie."
-                )
+                if audio else "Đang kiểm tra phụ đề có sẵn do YouTube cung cấp."
             )
-        )
-        extractor_class = AudioTranscriptBatchExtractor if audio else TranscriptBatchExtractor
-        extractor = extractor_class(
-            video_url=url,
-            output_dir=output,
-            cookie_browser=self.COOKIE_BROWSER_OPTIONS[self.cookie_browser_var.get()],
-            progress_callback=self.queue_progress,
-            cancel_event=self.cancel_event,
         )
         threading.Thread(target=self.run_transcripts, args=(extractor,), daemon=True).start()
 
@@ -1706,15 +1855,18 @@ class SlideFlowApp(ctk.CTk):
 
     def set_running(self, running: bool) -> None:
         self.worker_running = running
-        lock_settings = running and self.active_job_kind == "script"
+        lock_settings = running and self.active_job_kind != "slide"
         setting_state = "disabled" if lock_settings else "normal"
         self.script_button.configure(state="disabled" if running else "normal")
         self.audio_script_button.configure(state="disabled" if running else "normal")
+        self.download_button.configure(state="disabled" if running or self.update_installing else "normal")
         self.url_entry.configure(state=setting_state)
+        self.video_file_button.configure(state=setting_state)
         self.output_button.configure(state=setting_state)
         self.preset.configure(state=setting_state)
         self.quality.configure(state=setting_state)
         self.transcript_check.configure(state=setting_state)
+        self.audio_engine.configure(state=setting_state)
         self.cookie_browser_menu.configure(state=setting_state)
         self.custom_interval_slider.configure(state=setting_state)
         self.custom_threshold_slider.configure(state=setting_state)
@@ -1737,7 +1889,7 @@ class SlideFlowApp(ctk.CTk):
             self.start_button.configure(text="Đang dừng…", state="disabled")
         elif self.playlist_loading:
             self.start_button.configure(text="Đọc playlist…", state="disabled")
-        elif self.worker_running and self.active_job_kind == "script":
+        elif self.worker_running and self.active_job_kind != "slide":
             self.start_button.configure(text="Tạo slide", state="disabled")
         elif self.slide_jobs.active is not None or len(self.slide_jobs):
             self.start_button.configure(text="Thêm hàng chờ", state="normal")
@@ -1907,11 +2059,21 @@ class SlideFlowApp(ctk.CTk):
 
     def update_progress(self, message: str, value: float) -> None:
         self.set_tone("running")
+        if message == ATTACHMENT_ONLY:
+            self.status_label.configure(text="Đang chờ bản tải từ Ecademy")
+            self.status_detail.configure(text=message)
+            self.set_progress(value)
+            return
         self.status_label.configure(text=message)
         self.set_progress(value)
+        if message == ECADEMY_WAIT_MESSAGE:
+            self.status_detail.configure(text=ECADEMY_PLAY_INSTRUCTIONS)
+            return
         if "trực tuyến" in message:
             self.status_detail.configure(text="Đang lấy các khung hình cần thiết trực tiếp từ luồng video.")
-        elif "script" in message.lower():
+        elif message.startswith("Đang thu âm thanh Ecademy"):
+            self.status_detail.configure(text="Giữ bản ghi tiếp tục phát trong cửa sổ Chrome.")
+        elif message.startswith("Đang lấy script") and self.active_job_kind == "script" and not self.audio_script_running:
             self.status_detail.configure(text="Lưu phụ đề có sẵn; video không có phụ đề sẽ được ghi trong báo cáo.")
         elif "giới hạn tuổi" in message:
             self.status_detail.configure(text="SlideFlow chỉ dùng phiên đăng nhập trong bộ nhớ và không xuất cookie ra tệp.")
@@ -1931,7 +2093,9 @@ class SlideFlowApp(ctk.CTk):
         else:
             self.after(0, self.finish_success, result)
 
-    def run_transcripts(self, extractor: TranscriptBatchExtractor) -> None:
+    def run_transcripts(
+        self, extractor: TranscriptBatchExtractor | EcademyTranscriptExtractor | LocalVideoTranscriptExtractor,
+    ) -> None:
         try:
             result = extractor.extract()
         except InterruptedError:
@@ -1976,6 +2140,7 @@ class SlideFlowApp(ctk.CTk):
             text=(
                 "Script đã lưu và báo cáo tạm vẫn nằm trong thư mục kết quả."
                 if self.active_job_kind == "script"
+                else "Đã dọn tệp tải tạm." if self.active_job_kind == "download"
                 else "Các kết quả chưa hoàn tất không được đưa vào PDF."
             )
         )
@@ -2009,12 +2174,14 @@ class SlideFlowApp(ctk.CTk):
     def finish_success(self, result: ExtractionResult) -> None:
         self.result = result
         self.slide_history.add(result.title, result.pdf_path, result.output_dir)
+        captions_requested = False
         if self.slide_jobs.active is not None:
+            captions_requested = self.slide_jobs.active.save_transcript
             self.slide_jobs.finish_active()
             self.slide_batch_completed += 1
         self.set_running(False)
         self.set_progress(1)
-        self.show_result(result)
+        self.show_result(result, captions_requested=captions_requested)
         self.refresh_history_card()
         self.refresh_slide_queue_card()
         if len(self.slide_jobs):
@@ -2073,13 +2240,21 @@ class SlideFlowApp(ctk.CTk):
                 text=f"Có {result.saved_count} script; {result.pending_count} video đang chờ. "
                      "Hãy bấm Lấy script lại sau để tiếp tục."
             )
+        elif result.missing_count == result.total_count:
+            self.set_tone("idle")
+            if self.audio_script_running:
+                self.status_label.configure(text="Chưa nhận dạng được lời thoại")
+                self.status_detail.configure(text="Xem báo cáo để kiểm tra kết quả.")
+            else:
+                self.status_label.configure(text="Video chưa có phụ đề để lưu" if not result.is_playlist else "Playlist chưa có phụ đề để lưu")
+                self.status_detail.configure(text="Chọn Chép âm thanh để tạo bản chép lời.")
         else:
-            self.set_tone("success")
-            self.status_label.configure(text="Đã lấy xong script")
+            self.set_tone("success" if result.saved_count else "error")
+            self.status_label.configure(text="Đã hoàn tất" if result.saved_count else "Chưa lưu được bản chép lời")
             self.status_detail.configure(
                 text=f"Có {result.saved_count}/{result.total_count} script "
-                     f"({result.reused_count} đã có, {result.new_count} mới); "
-                     f"{result.age_count} cần xác thực, {result.failed_count} lỗi khác."
+                     f"({result.reused_count} đã có, {result.new_count} mới). "
+                     f"Thiếu {result.missing_count}, lỗi hoặc cần xác thực {result.failed_count + result.age_count}."
             )
         self.show_transcript_result(result)
         if len(self.slide_jobs):
@@ -2148,7 +2323,7 @@ class SlideFlowApp(ctk.CTk):
             command=lambda: self.open_path(result.output_dir),
         ).grid(row=0, column=1, sticky="ew", padx=(6, 0))
 
-    def show_result(self, result: ExtractionResult) -> None:
+    def show_result(self, result: ExtractionResult, *, captions_requested: bool = False) -> None:
         for child in self.result_card.winfo_children():
             child.destroy()
         self.preview_images.clear()
@@ -2224,6 +2399,18 @@ class SlideFlowApp(ctk.CTk):
             text_color=self.TEXT,
             command=lambda: self.open_path(result.output_dir),
         ).grid(row=0, column=1, sticky="ew", padx=(6, 0))
+        if result.transcript_path:
+            actions.grid_columnconfigure(2, weight=1)
+            ctk.CTkButton(
+                actions, text="Mở phụ đề", height=44, corner_radius=10,
+                fg_color=self.SURFACE, hover_color=self.SURFACE_HOVER,
+                text_color=self.TEXT, command=lambda: self.open_path(result.transcript_path),
+            ).grid(row=0, column=2, sticky="ew", padx=(6, 0))
+        elif captions_requested:
+            ctk.CTkLabel(
+                actions, text="Chưa có tệp phụ đề kèm theo. Dùng Chép âm thanh để tạo lời thoại.",
+                text_color=self.MUTED, anchor="w",
+            ).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(8, 0))
 
     @staticmethod
     def open_path(path: str) -> None:

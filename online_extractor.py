@@ -100,6 +100,11 @@ def normalize_end_time(value: str) -> str:
 class OnlineSlideExtractor:
     """Extract frames from a temporary stream URL without saving the video."""
 
+    scan_label = "Đang xem trực tuyến"
+    read_error = "Không thể đọc luồng video trực tuyến. Hãy thử lại sau."
+    incomplete_scan_hint = "Kết quả chưa đáng tin cậy; hãy kiểm tra Internet rồi thử lại."
+    result_mode = "online"
+
     COOKIE_BROWSER_NAMES = {
         "chrome": "Chrome",
         "safari": "Safari",
@@ -213,6 +218,61 @@ class OnlineSlideExtractor:
         message = str(error).lower()
         return any(marker in message for marker in cls.AUTH_ERROR_MARKERS)
 
+    @classmethod
+    def browser_login_error(cls, browser: str, error: Exception) -> str:
+        """Explain cookie failures, including causes hidden by yt-dlp wrappers."""
+        browser_name = cls.COOKIE_BROWSER_NAMES[browser]
+        details = []
+        seen = set()
+        current = error
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            details.append(str(current).lower())
+            current = current.__cause__ or current.__context__
+        detail = "\n".join(details)
+        prefix = f"Không thể đọc phiên đăng nhập {browser_name}. "
+        alternative = (
+            "Bạn cũng có thể đăng nhập YouTube bằng Safari hoặc Firefox, "
+            "rồi chọn đúng trình duyệt ở mục Đăng nhập YouTube trong SlideFlow."
+        )
+        if any(marker in detail for marker in (
+            "operation not permitted", "permission denied", "access is denied",
+        )):
+            return (
+                prefix + "macOS hoặc hệ điều hành đang chặn quyền đọc hồ sơ trình duyệt. "
+                "Trên macOS, mở Cài đặt hệ thống → Quyền riêng tư & Bảo mật → "
+                "Quyền truy cập toàn bộ ổ đĩa (Full Disk Access), thêm và bật SlideFlow.app "
+                "đang dùng, sau đó thoát hẳn và mở lại SlideFlow. " + alternative
+            )
+        if "could not find" in detail and "cookies database" in detail:
+            return (
+                prefix + f"Không tìm thấy cơ sở dữ liệu cookie của {browser_name}. "
+                f"Hãy mở {browser_name} bằng cùng tài khoản macOS, đăng nhập YouTube "
+                "và kiểm tra video có phát được. Nếu bạn dùng trình duyệt khác, "
+                "hãy chọn đúng trình duyệt ở mục Đăng nhập YouTube trong SlideFlow. "
+                "Nếu đã có hồ sơ trình duyệt mà vẫn gặp lỗi, kiểm tra quyền của SlideFlow "
+                "tại Cài đặt hệ thống → Quyền riêng tư & Bảo mật → "
+                "Quyền truy cập toàn bộ ổ đĩa (Full Disk Access), rồi mở lại ứng dụng."
+            )
+        if any(marker in detail for marker in ("keychain", "decrypt", "safe storage")):
+            return (
+                prefix + "Không lấy được khóa giải mã cookie. "
+                f"Mở và đăng nhập {browser_name}; nếu macOS hỏi quyền truy cập "
+                f"khóa {browser_name} Safe Storage trong Keychain, hãy cho phép SlideFlow. "
+                + alternative
+            )
+        if "failed to load cookies" in detail or "could not copy" in detail:
+            return (
+                prefix + f"Không nạp được cookie của {browser_name}. "
+                f"Hãy đóng {browser_name}, mở lại SlideFlow và thử lại. " + alternative
+            )
+        return (
+            f"Không thể xác thực video bằng {browser_name}. "
+            f"Hãy mở video trong {browser_name}, đăng nhập YouTube và hoàn tất "
+            "yêu cầu xác nhận của YouTube (nếu có), rồi thử lại. "
+            f"Chi tiết: {error}"
+        )
+
     def extract_youtube_info(self, url: str, overrides: Optional[dict] = None) -> dict:
         """Fetch metadata publicly, retrying with browser login only if required."""
         options = self.youtube_options()
@@ -226,7 +286,7 @@ class OnlineSlideExtractor:
 
             browser_name = self.COOKIE_BROWSER_NAMES[self.cookie_browser]
             self.progress(
-                f"Video giới hạn tuổi • đang dùng đăng nhập {browser_name}…",
+                f"YouTube yêu cầu đăng nhập/xác nhận (có thể giới hạn tuổi) • đang dùng {browser_name}…",
                 0.04,
             )
             try:
@@ -235,19 +295,8 @@ class OnlineSlideExtractor:
                 with yt_dlp.YoutubeDL(cookie_options) as downloader:
                     info = downloader.extract_info(url, download=False)
             except Exception as cookie_error:
-                cookie_detail = str(cookie_error).lower()
-                if "could not find chrome cookies database" in cookie_detail or "operation not permitted" in cookie_detail:
-                    raise RuntimeError(
-                        f"Không thể đọc phiên đăng nhập {browser_name} trên máy này. "
-                        "Hãy kiểm tra quyền truy cập hồ sơ trình duyệt của SlideFlow trong Cài đặt macOS, "
-                        "rồi thử lại. "
-                        f"Chi tiết: {cookie_error}"
-                    ) from cookie_error
                 raise RuntimeError(
-                    f"Không thể xác thực video bằng {browser_name}. "
-                    f"Hãy đăng nhập YouTube và xác nhận tuổi trong {browser_name}, rồi thử lại. "
-                    "Nếu macOS hỏi quyền truy cập mật khẩu/cookie, hãy cho phép SlideFlow. "
-                    f"Chi tiết: {cookie_error}"
+                    self.browser_login_error(self.cookie_browser, cookie_error)
                 ) from cookie_error
         return info
 
@@ -408,7 +457,10 @@ class OnlineSlideExtractor:
             if key in allowed and value
         )
 
-    def fetch_frame(self, stream_url: str, headers: dict, timestamp: float) -> np.ndarray:
+    def fetch_frame(
+        self, stream_url: str, headers: dict, timestamp: float, *,
+        demuxer: Optional[str] = None, video_stream: Optional[int] = None,
+    ) -> np.ndarray:
         command = [
             self.ffmpeg_executable(),
             "-hide_banner",
@@ -420,8 +472,12 @@ class OnlineSlideExtractor:
         blob = self.header_blob(headers)
         if blob:
             command.extend(["-headers", blob])
+        if demuxer:
+            command.extend(["-protocol_whitelist", "file", "-f", demuxer])
+        command.extend(["-i", stream_url])
+        if video_stream is not None:
+            command.extend(["-map", f"0:{video_stream}", "-vf", f"scale=-2:min(ih\\,{self.quality})"])
         command.extend([
-            "-i", stream_url,
             "-frames:v", "1",
             "-an",
             "-f", "image2pipe",
@@ -652,19 +708,23 @@ class OnlineSlideExtractor:
                 lines.append(line)
         return "\n".join(lines)
 
+    def read_caption_track(self, info: dict, track: dict) -> str:
+        headers = {**(info.get("http_headers") or {}), **(track.get("http_headers") or {})}
+        request = urllib.request.Request(track["url"], headers=headers)
+        with urllib.request.urlopen(request, timeout=25) as response:
+            return self.parse_transcript(response.read(), track.get("ext", "vtt")).strip()
+
     def save_available_transcript(self, info: dict, folder: Path, title: str) -> Optional[str]:
         if not self.save_transcript:
             return None
         track = self.subtitle_track(info)
         if not track:
             return None
-        request = urllib.request.Request(track["url"], headers=info.get("http_headers") or {})
         try:
-            with urllib.request.urlopen(request, timeout=25) as response:
-                text = self.parse_transcript(response.read(), track.get("ext", "vtt"))
+            text = self.read_caption_track(info, track)
         except Exception:
             return None
-        if not text.strip():
+        if not text:
             return None
         path = folder / f"{self.safe_name(title)} - transcript.txt"
         path.write_text(text, encoding="utf-8")
@@ -733,7 +793,7 @@ class OnlineSlideExtractor:
                     completed_count += 1
                     value = 0.08 + 0.78 * (completed_count / len(timestamps))
                     self.progress(
-                        f"Đang xem trực tuyến • {int(timestamp // 60):02d}:{int(timestamp % 60):02d}",
+                        f"{self.scan_label} • {int(timestamp // 60):02d}:{int(timestamp % 60):02d}",
                         value,
                     )
                     try:
@@ -741,7 +801,7 @@ class OnlineSlideExtractor:
                     except (subprocess.TimeoutExpired, RuntimeError, OSError):
                         failures += 1
                         if failures >= 4 and not saved:
-                            raise RuntimeError("Không thể đọc luồng video trực tuyến. Hãy thử lại sau.")
+                            raise RuntimeError(self.read_error)
 
         if not saved:
             raise RuntimeError("Không tìm thấy khung hình phù hợp trong video.")
@@ -750,7 +810,7 @@ class OnlineSlideExtractor:
         if len(timestamps) >= 4 and successful_count < minimum_successes:
             raise RuntimeError(
                 f"Chỉ đọc được {successful_count}/{len(timestamps)} mốc video. "
-                "Kết quả chưa đáng tin cậy; hãy kiểm tra Internet rồi thử lại."
+                f"{self.incomplete_scan_hint}"
             )
 
         self.progress("Đang tạo PDF…", 0.90)
@@ -775,14 +835,18 @@ class OnlineSlideExtractor:
             output_dir=str(job_dir),
             pdf_path=str(pdf_path),
             transcript_path=transcript_path,
+            mode=self.result_mode,
         )
         self.progress("Hoàn tất", 1.0)
         return result
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Online-first YouTube slide extractor")
-    parser.add_argument("url", help="YouTube video URL")
+    from ecademy_extractor import EcademySlideExtractor, ecademy_conference_id
+    from local_video_extractor import LocalVideoSlideExtractor, local_video_path
+
+    parser = argparse.ArgumentParser(description="SlideFlow slide extractor")
+    parser.add_argument("source", help="Video file, YouTube URL, or Ecademy conference URL")
     parser.add_argument("--output", default=str(Path.home() / "Documents" / "SlideFlow"))
     parser.add_argument("--interval", type=int, default=8)
     parser.add_argument("--end-time", type=parse_end_time, default=None, help="Stop slide scanning at hours:minutes[:seconds]; 00:00:00 scans the full video")
@@ -795,15 +859,21 @@ def main() -> None:
         help="Use browser login only when YouTube requires authentication",
     )
     args = parser.parse_args()
-    extractor = OnlineSlideExtractor(
-        args.url,
+    source = args.source.strip()
+    extractor_class = OnlineSlideExtractor
+    if ecademy_conference_id(source):
+        extractor_class = EcademySlideExtractor
+    elif local_video_path(source):
+        extractor_class = LocalVideoSlideExtractor
+    extractor = extractor_class(
+        source,
         args.output,
         interval=args.interval,
         end_time=args.end_time,
         similarity_threshold=args.threshold,
         quality=args.quality,
         save_transcript=not args.no_transcript,
-        cookie_browser=args.cookies_from_browser,
+        cookie_browser=args.cookies_from_browser if extractor_class is OnlineSlideExtractor else None,
         progress_callback=lambda message, value: print(f"[{value:>5.0%}] {message}"),
     )
     result = extractor.extract()

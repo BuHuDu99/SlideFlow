@@ -161,8 +161,10 @@ inputs, and 6px for small tags.
   one UI polling timer, and cancel all progress timers when closing.
 
 - **Native title bar:** on macOS, request Tk's per-window dark appearance
-  so the native title bar matches the dark content without changing the
-  system appearance. Preserve the native window controls.
+  without changing the system appearance. After mapping, use AppKit to blend
+  the native title bar into `background` and hide the duplicate window title.
+  Preserve the native window controls, dragging, resizing and content inset;
+  fall back to Tk's dark title bar when AppKit is unavailable.
 - **Layout:** a 300px sidebar (`topbar` background) holds every setting, and
   the main column holds the task. Settings never share a row with the
   primary action.

@@ -13,7 +13,11 @@ from unittest.mock import patch
 import app_update as updater
 
 
-def payload(version="v2.9.0", content=b"dmg"):
+CURRENT_MAJOR, CURRENT_MINOR, CURRENT_PATCH = updater.version_tuple(updater.APP_VERSION)
+NEXT_VERSION = f"{CURRENT_MAJOR}.{CURRENT_MINOR}.{CURRENT_PATCH + 1}"
+
+
+def payload(version=f"v{NEXT_VERSION}", content=b"dmg"):
     return {"tag_name": version, "assets": [{
         "name": "SlideFlow.dmg", "state": "uploaded", "size": len(content),
         "digest": "sha256:" + hashlib.sha256(content).hexdigest(),
@@ -23,18 +27,18 @@ def payload(version="v2.9.0", content=b"dmg"):
 
 class UpdateTests(unittest.TestCase):
     def test_only_new_stable_versions(self):
-        self.assertIsNone(updater.parse_release(payload("v2.8.0")))
-        self.assertIsNone(updater.parse_release(payload("v2.7.3")))
-        self.assertEqual(updater.parse_release(payload("v2.10.0")).version, "2.10.0")
+        self.assertIsNone(updater.parse_release(payload(f"v{updater.APP_VERSION}")))
+        self.assertIsNone(updater.parse_release(payload("v2.7.3"), current="2.8.0"))
+        self.assertEqual(updater.parse_release(payload("v2.10.0"), current="2.9.0").version, "2.10.0")
         for field in ("draft", "prerelease"):
             self.assertIsNone(updater.parse_release({**payload(), field: True}))
         with self.assertRaises(ValueError):
             updater.parse_release(payload("v2.9.0-rc1"))
 
     def test_reject_foreign_or_insecure_downloads(self):
-        for url in ("http://github.com/BuHuDu99/SlideFlow/releases/download/v2.9.0/SlideFlow.dmg",
-                    "https://evil.test/SlideFlow.dmg", "https://github.com/other/repo/releases/download/v2.9.0/SlideFlow.dmg",
-                    "https://github.com/BuHuDu99/SlideFlow/releases/download/v2.9.0/SlideFlow.dmg?x=1"):
+        for url in (f"http://github.com/BuHuDu99/SlideFlow/releases/download/v{NEXT_VERSION}/SlideFlow.dmg",
+                    "https://evil.test/SlideFlow.dmg", f"https://github.com/other/repo/releases/download/v{NEXT_VERSION}/SlideFlow.dmg",
+                    f"https://github.com/BuHuDu99/SlideFlow/releases/download/v{NEXT_VERSION}/SlideFlow.dmg?x=1"):
             data = payload(); data["assets"][0]["browser_download_url"] = url
             with self.assertRaises(ValueError): updater.parse_release(data)
 
@@ -137,7 +141,7 @@ class UpdateTests(unittest.TestCase):
 
     def test_latest_api_uses_timeout_and_public_endpoint(self):
         with patch.object(updater, "urlopen", return_value=io.BytesIO(json.dumps(payload()).encode())) as fetch:
-            self.assertEqual(updater.check_release().version, "2.9.0")
+            self.assertEqual(updater.check_release().version, NEXT_VERSION)
             self.assertEqual(fetch.call_args.args[0].full_url, updater.API_URL)
             self.assertEqual(fetch.call_args.kwargs["timeout"], 15)
 

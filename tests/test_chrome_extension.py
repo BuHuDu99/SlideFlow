@@ -26,9 +26,98 @@ class ChromeExtensionTests(unittest.TestCase):
         )
 
         self.assertEqual(EXTENSION_ID, computed_id)
-        self.assertEqual(["activeTab", "nativeMessaging"], manifest["permissions"])
+        self.assertEqual(["activeTab", "nativeMessaging", "scripting", "contextMenus"], manifest["permissions"])
         self.assertNotIn("host_permissions", manifest)
         self.assertEqual("background.js", manifest["background"]["service_worker"])
+
+    @unittest.skipUnless(shutil.which("node"), "Node.js is needed to run the extension script")
+    def test_sends_only_the_canonical_youtube_link_from_the_ecademy_tab(self):
+        subprocess.run(
+            ["node", "-", str(ROOT / "chrome_extension" / "background.js")],
+            input=r"""
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const vm = require("node:vm");
+
+const base = "https://hoitaimuihongnhi.ecademy.vn";
+const location = new URL(base + "/trang-chu/hoi-thao/1333/noi-dung/1?code=private-fixture");
+const frame = (src, title, contentDocument, visible = true) => ({
+  src, title, contentDocument, getClientRects: () => visible ? [{}] : [],
+});
+const doc = (...frames) => ({
+  baseURI: base,
+  querySelectorAll: () => frames,
+  defaultView: { getComputedStyle: () => ({visibility: "visible"}) },
+});
+const id = "Ab_Cd-Ef123";
+const youtube = frame("https://www.youtube-nocookie.com/embed/" + id + "?origin=private-fixture", "Bài giảng");
+const wrapper = frame(base + "/assets/plugins/video/web.html?vid=" + id + "&type=youtube", "Wrapper", doc(youtube));
+const hidden = frame("https://www.youtube.com/embed/Hidd_en0000", "Hidden", null, false);
+const spoof = frame("https://www.youtube.com.attacker.test/embed/Spoof_ed000", "Spoof");
+const sent = [];
+const sandbox = {URL, Blob, location, document: doc(wrapper, hidden, spoof), setTimeout: () => 0};
+let onClick;
+let onMenu;
+sandbox.chrome = {
+  action: {
+    onClicked: {addListener: handler => { onClick = handler; }},
+    setBadgeBackgroundColor() {}, setBadgeText() {}, setTitle() {},
+  },
+  contextMenus: {
+    create: item => assert.equal(item.title, "Lấy phụ đề"),
+    onClicked: {addListener: handler => { onMenu = handler; }},
+  },
+  scripting: {
+    executeScript: async request => {
+      assert.deepEqual({ ...request.target }, {tabId: 1});
+      return [{result: await request.func(...request.args)}];
+    },
+  },
+  runtime: {
+    onInstalled: {addListener: handler => handler()},
+    sendNativeMessage: (host, message, reply) => {
+      assert.equal(host, "com.buihuuduc.slideflow");
+      sent.push(JSON.stringify(message));
+      reply({ok: true});
+    },
+  },
+};
+vm.runInNewContext(fs.readFileSync(process.argv[2], "utf8"), sandbox);
+(async () => {
+  await onClick({id: 1, url: location.href, title: "Hội thảo 1333"});
+  assert.deepEqual(sent.map(JSON.parse), [{action: "enqueue", url: "https://www.youtube.com/watch?v=" + id, title: "Bài giảng"}]);
+  sandbox.document = doc(youtube, frame("https://www.youtube.com/embed/Another0001", "Another"));
+  await onClick({id: 1, url: location.href, title: "Hội thảo 1333"});
+  assert.equal(sent.length, 1, "the extension should not choose between two visible videos");
+  await onClick({id: 1, url: "https://www.youtube.com/watch?v=" + id, title: "Video - YouTube"});
+  assert.equal(JSON.parse(sent[1]).title, "Video");
+  sandbox.document = doc(youtube);
+  await onMenu({menuItemId: "slideflow-captions"}, {id: 1, url: location.href, title: "Hội thảo 1333"});
+  assert.deepEqual(JSON.parse(sent[2]), {action: "captions", url: "https://www.youtube.com/watch?v=" + id, title: "Bài giảng"});
+
+  const track = {language: "vi", kind: "subtitles", mode: "disabled", cues: [
+    {getCueAsHTML: () => ({textContent: "Phụ đề trong phiên hiện tại"})}
+  ]};
+  const video = {title: "Bản ghi thử", textTracks: [track], isConnected: true, getClientRects: () => [{}]};
+  const anchor = {click() { this.clicked = true; }};
+  sandbox.document = {
+    ...doc(),
+    querySelectorAll: selector => selector === "video" ? [video] : [],
+    createElement: name => name === "a" ? anchor : null,
+  };
+  await onMenu({menuItemId: "slideflow-captions"}, {id: 1, url: location.href});
+  assert.equal(sent.length, 3, "native captions should be saved without a desktop request");
+  assert.equal(track.mode, "disabled");
+  assert.equal(anchor.download, "Bản ghi thử - phu de.txt");
+  assert.equal(anchor.clicked, true);
+  assert.equal(await (await fetch(anchor.href)).text(), "Phụ đề trong phiên hiện tại\n");
+  URL.revokeObjectURL(anchor.href);
+})().catch(error => { console.error(error); process.exitCode = 1; });
+""",
+            text=True,
+            capture_output=True,
+            check=True,
+        )
 
     def test_installer_allows_only_the_bundled_extension(self):
         installer = ROOT / "chrome_extension" / "install_host.command"

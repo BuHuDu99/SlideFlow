@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import signal
+import subprocess
 import tempfile
 import threading
 import urllib.error
@@ -42,6 +45,29 @@ class TranscriptBatchResult:
     is_playlist: bool
     paused_reason: Optional[str] = None
     method_label: str = "Phụ đề do YouTube cung cấp"
+
+
+def save_single_transcript(
+    folder: Path, title: str, text: str | None, *,
+    source: str, method_label: str, missing_reason: str,
+) -> TranscriptBatchResult:
+    folder.mkdir(parents=True, exist_ok=False)
+    paths: list[str] = []
+    status = missing_reason
+    if text:
+        path = folder / f"{title} - transcript.txt"
+        TranscriptBatchExtractor.save_text(path, text + "\n")
+        paths.append(str(path))
+        status = f"Đã lưu {path.name}"
+
+    report = folder / "Kết quả lấy script.txt"
+    TranscriptBatchExtractor.save_text(report, f"{title}\n{source}\n{method_label}\n\n{status}\n")
+    return TranscriptBatchResult(
+        title=title, total_count=1, saved_count=len(paths), reused_count=0, new_count=len(paths),
+        missing_count=1 - len(paths), age_count=0, failed_count=0, pending_count=0,
+        output_dir=str(folder), report_path=str(report), transcript_paths=paths,
+        is_playlist=False, method_label=method_label,
+    )
 
 
 class TranscriptBatchExtractor(OnlineSlideExtractor):
@@ -182,10 +208,7 @@ class TranscriptBatchExtractor(OnlineSlideExtractor):
         track = self.subtitle_track(info)
         if not track:
             return None
-        request = urllib.request.Request(track["url"], headers=info.get("http_headers") or {})
-        with urllib.request.urlopen(request, timeout=25) as response:
-            text = self.parse_transcript(response.read(), track.get("ext", "vtt"))
-        text = text.strip()
+        text = self.read_caption_track(info, track)
         if text:
             self.last_origin = "YouTube iOS (phụ đề gốc)"
             self.prefer_ios = True
@@ -218,14 +241,10 @@ class TranscriptBatchExtractor(OnlineSlideExtractor):
             return self.read_via_proxy(video_id)
         track = self.subtitle_track(info)
         if track:
-            request = urllib.request.Request(
-                track["url"], headers=info.get("http_headers") or {}
-            )
             try:
-                with urllib.request.urlopen(request, timeout=25) as response:
-                    text = self.parse_transcript(response.read(), track.get("ext", "vtt"))
+                text = self.read_caption_track(info, track)
                 self.last_origin = "YouTube trực tiếp"
-                return text.strip() or None
+                return text or None
             except urllib.error.HTTPError as error:
                 if error.code != 429 or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
                     raise
@@ -548,6 +567,43 @@ class TranscriptBatchExtractor(OnlineSlideExtractor):
         )
 
 
+class YouTubeCaptionExtractor(TranscriptBatchExtractor):
+    """Retrieve existing captions straight from the YouTube source."""
+
+    site_fallback_enabled = False
+    method_label = "Phụ đề có sẵn trên YouTube"
+    missing_label = "YouTube chưa cung cấp phụ đề"
+
+    def __init__(self, video_url: str, output_dir: str, *, progress_callback=None, cancel_event=None) -> None:
+        super().__init__(video_url, output_dir, progress_callback=progress_callback, cancel_event=cancel_event)
+
+    def extract_youtube_info(self, url: str, overrides: Optional[dict] = None) -> dict:
+        return super().extract_youtube_info(url, {"ignore_no_formats_error": True, **(overrides or {})})
+
+    def read_transcript(self, info: dict) -> Optional[str]:
+        track = self.subtitle_track(info)
+        if not track:
+            return None
+        text = self.read_caption_track(info, track)
+        if not text:
+            raise RuntimeError("YouTube liệt kê phụ đề nhưng chưa trả dữ liệu để lưu.")
+        return text
+
+    def find_resume_folder(self) -> Optional[Path]:
+        folder = super().find_resume_folder()
+        if folder is None:
+            return None
+        for path in self.existing_scripts(folder).values():
+            try:
+                with path.open(encoding="utf-8") as handle:
+                    first_line = handle.readline()
+            except (OSError, UnicodeError):
+                return None
+            if first_line.startswith("[Bản chép lời tự động"):
+                return None
+        return folder
+
+
 class AudioTranscriptBatchExtractor(TranscriptBatchExtractor):
     """Produce a clearly labelled local speech-to-text draft from audio only.
 
@@ -705,7 +761,7 @@ class AudioTranscriptBatchExtractor(TranscriptBatchExtractor):
         return self._model
 
     def read_transcript(self, info: dict) -> Optional[str]:
-        self.last_origin = "Whisper cục bộ từ âm thanh"
+        self.last_origin = self.audio_origin
         fmt = self.audio_format(info)
         if not fmt:
             raise RuntimeError("YouTube không cung cấp luồng âm thanh công khai phù hợp.")
@@ -716,82 +772,202 @@ class AudioTranscriptBatchExtractor(TranscriptBatchExtractor):
         if expected_size > self.MAX_AUDIO_BYTES:
             raise RuntimeError("Âm thanh vượt quá 500 MB; video này được bỏ qua để tránh đầy ổ đĩa.")
         self.check_cancelled()
-        model = self.speech_model()
+        self.prepare_recognizer()
         extension = "m4a" if fmt["ext"] == "mp4" else fmt["ext"]
         with tempfile.TemporaryDirectory(prefix="slideflow-audio-") as temporary:
             audio_path = Path(temporary) / f"audio.{extension}"
-            headers = info.get("http_headers") or {}
-            request = urllib.request.Request(fmt["url"], headers=headers)
-            self.progress("Đang tải tạm âm thanh để chép lời…", self.item_progress(0.16))
-            with urllib.request.urlopen(request, timeout=40) as response, audio_path.open("wb") as destination:
-                size = 0
-                response_headers = getattr(response, "headers", {})
-                content_length = response_headers.get("Content-Length") if response_headers else None
-                total_size = int(content_length or expected_size or 0)
-                last_audio_percent = -1
-                last_audio_reported_bytes = -1
-                while chunk := response.read(1024 * 1024):
-                    self.check_cancelled()
-                    size += len(chunk)
-                    if size > self.MAX_AUDIO_BYTES:
-                        raise RuntimeError("Âm thanh vượt quá 500 MB; video này được bỏ qua để tránh đầy ổ đĩa.")
-                    destination.write(chunk)
-                    ratio = min(1.0, size / total_size) if total_size > 0 else 0.0
-                    percent = int(ratio * 100)
-                    should_report = (
-                        percent > last_audio_percent
-                        if total_size > 0
-                        else last_audio_reported_bytes < 0
-                        or size - last_audio_reported_bytes >= 5 * 1024 * 1024
-                    )
-                    if should_report:
-                        last_audio_percent = percent
-                        last_audio_reported_bytes = size
-                        downloaded_mb = size / (1024 * 1024)
-                        detail = (
-                            f"{downloaded_mb:.0f}/{total_size / (1024 * 1024):.0f} MB"
-                            if total_size > 0 else f"{downloaded_mb:.0f} MB"
-                        )
-                        self.progress(
-                            f"Đang tải âm thanh • {detail}",
-                            self.item_progress(0.16 + 0.12 * ratio),
-                        )
+            self.download_audio(info, fmt, audio_path, expected_size)
             self.check_cancelled()
-            self.progress("Đang phân tích âm thanh trước khi nhận dạng…", self.item_progress(0.30))
-            segments, transcription_info = model.transcribe(
-                str(audio_path),
-                language="vi",
-                beam_size=1,
-                best_of=1,
-                vad_filter=True,
-                condition_on_previous_text=False,
-            )
-            duration = float(
-                getattr(transcription_info, "duration", 0)
-                or info.get("duration")
-                or 0
-            )
-            lines = []
-            last_transcript_percent = -1
-            for segment in segments:
-                self.check_cancelled()
-                line = re.sub(r"\s+", " ", segment.text).strip()
-                if line and (not lines or line != lines[-1]):
-                    lines.append(line)
-                segment_end = float(getattr(segment, "end", 0) or 0)
-                ratio = min(1.0, segment_end / duration) if duration > 0 else 0.0
-                percent = int(ratio * 100)
-                if percent > last_transcript_percent:
-                    last_transcript_percent = percent
-                    detail = (
-                        f"{self.clock_label(segment_end)}/{self.clock_label(duration)}"
-                        if duration > 0 else self.clock_label(segment_end)
-                    )
-                    self.progress(
-                        f"Đang nhận dạng tiếng nói • {detail}",
-                        self.item_progress(0.30 + 0.68 * ratio),
-                    )
-            self.progress("Đã nhận dạng xong âm thanh", self.item_progress(0.98))
-        if not lines:
+            text = self.transcribe_audio(audio_path, info)
+        if not text:
             return None
-        return "[Bản chép lời tự động từ âm thanh; cần kiểm tra lại, nhất là thuật ngữ chuyên môn]\n" + "\n".join(lines)
+        return f"[{self.draft_label}]\n{text}"
+
+    def download_audio(self, info: dict, fmt: dict, destination: Path, expected_size: int) -> None:
+        headers = {**(info.get("http_headers") or {}), **(fmt.get("http_headers") or {})}
+        self.progress("Đang tải tạm âm thanh để chép lời…", self.item_progress(0.16))
+        size = 0
+        total = 0
+        chunk_size = 1024 * 1024
+        with destination.open("wb") as output:
+            while not total or size < total:
+                self.check_cancelled()
+                request_headers = headers.copy()
+                if expected_size or total:
+                    request_headers["Range"] = f"bytes={size}-{size + chunk_size - 1}"
+                request = urllib.request.Request(fmt["url"], headers=request_headers)
+                with urllib.request.urlopen(request, timeout=40) as response:
+                    partial = getattr(response, "status", 200) == 206
+                    response_headers = getattr(response, "headers", {})
+                    if partial:
+                        content_range = response_headers.get("Content-Range", "")
+                        match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", content_range)
+                        if not match:
+                            raise RuntimeError("Máy chủ trả về khoảng âm thanh không hợp lệ.")
+                        start, end, length = map(int, match.groups())
+                        if start != size or end < start or end >= length or (total and total != length):
+                            raise RuntimeError("Máy chủ trả về khoảng âm thanh không khớp.")
+                        total = length
+                    elif size:
+                        raise RuntimeError("Máy chủ ngừng hỗ trợ tải từng phần âm thanh.")
+                    else:
+                        total = int(response_headers.get("Content-Length") or 0)
+                    if total > self.MAX_AUDIO_BYTES:
+                        raise RuntimeError("Âm thanh vượt quá 500 MB.")
+                    while chunk := response.read(chunk_size):
+                        self.check_cancelled()
+                        size += len(chunk)
+                        if size > self.MAX_AUDIO_BYTES:
+                            raise RuntimeError("Âm thanh vượt quá 500 MB.")
+                        output.write(chunk)
+                        ratio = min(1.0, size / total) if total else 0.0
+                        detail = f"{size / chunk_size:.0f}"
+                        if total:
+                            detail += f"/{total / chunk_size:.0f}"
+                        self.progress(
+                            f"Đang tải âm thanh • {detail} MB", self.item_progress(0.16 + 0.12 * ratio)
+                        )
+                    if partial:
+                        if size != end + 1:
+                            raise RuntimeError("Tải thiếu dữ liệu âm thanh.")
+                    else:
+                        if total and size != total:
+                            raise RuntimeError("Tải thiếu dữ liệu âm thanh.")
+                        break
+
+    audio_origin = "Whisper cục bộ từ âm thanh"
+    draft_label = "Bản chép lời tự động từ âm thanh; cần kiểm tra lại, nhất là thuật ngữ chuyên môn"
+
+    def prepare_recognizer(self) -> None:
+        self.speech_model()
+
+    def transcribe_audio(self, audio_path: Path, info: dict) -> Optional[str]:
+        self.check_cancelled()
+        self.progress("Đang phân tích âm thanh trước khi nhận dạng…", self.item_progress(0.30))
+        segments, transcription_info = self.speech_model().transcribe(
+            str(audio_path),
+            language="vi",
+            beam_size=1,
+            best_of=1,
+            vad_filter=True,
+            condition_on_previous_text=False,
+        )
+        duration = float(
+            getattr(transcription_info, "duration", 0)
+            or info.get("duration")
+            or 0
+        )
+        lines = []
+        last_transcript_percent = -1
+        for segment in segments:
+            self.check_cancelled()
+            line = re.sub(r"\s+", " ", segment.text).strip()
+            if line and (not lines or line != lines[-1]):
+                lines.append(line)
+            segment_end = float(getattr(segment, "end", 0) or 0)
+            ratio = min(1.0, segment_end / duration) if duration > 0 else 0.0
+            percent = int(ratio * 100)
+            if percent > last_transcript_percent:
+                last_transcript_percent = percent
+                detail = (
+                    f"{self.clock_label(segment_end)}/{self.clock_label(duration)}"
+                    if duration > 0 else self.clock_label(segment_end)
+                )
+                self.progress(
+                    f"Đang nhận dạng tiếng nói • {detail}",
+                    self.item_progress(0.30 + 0.68 * ratio),
+                )
+        self.progress("Đã nhận dạng xong âm thanh", self.item_progress(0.98))
+        return "\n".join(lines) or None
+
+
+class LoiVietTranscriptBatchExtractor(AudioTranscriptBatchExtractor):
+    """Use the installed Phụ đề Việt worker and its shared runtime lock."""
+
+    method_label = "Nhận dạng âm thanh cục bộ bằng Qwen của Phụ đề Việt"
+    audio_origin = "Qwen (Phụ đề Việt) từ âm thanh"
+    draft_label = "Bản chép lời tự động bằng Qwen (Phụ đề Việt). Cần nghe kiểm tra thuật ngữ và số liệu."
+    runtime = Path.home() / "Library" / "Application Support" / "LoiViet" / "Runtime"
+
+    def prepare_recognizer(self) -> None:
+        required = (".venv-qwen/bin/python", "gui_worker.py", "transcribe_qwen.py")
+        if not all((self.runtime / name).is_file() for name in required):
+            raise RuntimeError("Chưa có bộ nhận dạng Qwen. Hãy cài Phụ đề Việt hoặc chọn Whisper.")
+
+    def transcribe_audio(self, audio_path: Path, info: dict) -> Optional[str]:
+        from shutil import which
+
+        output = audio_path.parent / "qwen"
+        command = [
+            str(self.runtime / ".venv-qwen/bin/python"), "-B",
+            str(self.runtime / "gui_worker.py"), str(self.runtime / "transcribe_qwen.py"),
+            str(audio_path), "--output", str(output), "--offline", "--fast", "--formats", "txt",
+        ]
+        env = os.environ.copy()
+        # The packaged SlideFlow Python must not influence the external venv.
+        for name in ("PYTHONHOME", "PYTHONPATH", "DYLD_LIBRARY_PATH", "DYLD_FRAMEWORK_PATH",
+                     "DYLD_FALLBACK_LIBRARY_PATH", "DYLD_FALLBACK_FRAMEWORK_PATH"):
+            env.pop(name, None)
+        env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        if not which("ffmpeg", path=env["PATH"]):
+            raise RuntimeError("Phụ đề Việt cần FFmpeg. Hãy cài FFmpeg hoặc chọn Whisper.")
+        env.update(
+            LOIVIET_PARENT_PID=str(os.getpid()), PYTHONUNBUFFERED="1",
+            HF_HUB_DISABLE_TELEMETRY="1", TOKENIZERS_PARALLELISM="false",
+        )
+        self.check_cancelled()
+        self.progress("Đang khởi động Qwen của Phụ đề Việt…", self.item_progress(0.30))
+        # A disk-backed log avoids blocking on partial lines and is removed with the audio.
+        log = audio_path.parent / "qwen.log"
+        with log.open("wb") as writer, log.open("rb") as reader:
+            with subprocess.Popen(
+                command, cwd=self.runtime, env=env, stdout=writer, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            ) as worker:
+                last_detail = ""
+                try:
+                    while True:
+                        self.check_cancelled()
+                        offset = reader.tell()
+                        line = reader.readline()
+                        if line.endswith(b"\n"):
+                            decoded = line.decode("utf-8", errors="replace").strip()
+                            marker = "LOIVIET_EVENT "
+                            if decoded.startswith(marker):
+                                try:
+                                    event = json.loads(decoded[len(marker):])
+                                except json.JSONDecodeError:
+                                    continue
+                                if event.get("stage") == "asr" and isinstance(event.get("progress"), (float, int)):
+                                    ratio = min(1.0, max(0.0, event["progress"]))
+                                    self.progress(
+                                        f"Qwen • đã chép {ratio:.0%} âm thanh",
+                                        self.item_progress(0.30 + 0.68 * ratio),
+                                    )
+                            elif decoded:
+                                last_detail = decoded
+                            continue
+                        if worker.poll() is not None:
+                            break
+                        reader.seek(offset)
+                        self.cancel_event.wait(0.25)
+                finally:
+                    if worker.poll() is None:
+                        try:
+                            os.killpg(worker.pid, signal.SIGTERM)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            worker.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            pass
+                        try:
+                            os.killpg(worker.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                if worker.returncode:
+                    raise RuntimeError(last_detail or f"Bộ nhận dạng Qwen thoát với mã {worker.returncode}.")
+        self.check_cancelled()
+        result = output / f"{audio_path.stem}.txt"
+        self.progress("Đã nhận dạng xong âm thanh", self.item_progress(0.98))
+        return result.read_text(encoding="utf-8").strip() or None

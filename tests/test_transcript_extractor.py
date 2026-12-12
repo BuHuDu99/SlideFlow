@@ -3,11 +3,13 @@ import threading
 import unittest
 from pathlib import Path
 from urllib.error import HTTPError
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from huggingface_hub.errors import LocalEntryNotFoundError
 from subtitle_proxy import SiteCaptionUnavailable
-from transcript_extractor import AudioTranscriptBatchExtractor, TranscriptBatchExtractor
+from transcript_extractor import (
+    AudioTranscriptBatchExtractor, LoiVietTranscriptBatchExtractor, TranscriptBatchExtractor,
+)
 
 
 class TranscriptBatchTests(unittest.TestCase):
@@ -68,6 +70,66 @@ class TranscriptBatchTests(unittest.TestCase):
             self.assertTrue(any("Đang tải âm thanh" in message for message, _ in progress))
             self.assertTrue(any("1:00/1:00" in message for message, _ in progress))
             self.assertEqual(progress[-1][0], "Đã nhận dạng xong âm thanh")
+
+    def test_audio_download_requests_consecutive_ranges(self) -> None:
+        import io
+
+        class Response(io.BytesIO):
+            status = 206
+
+            def __init__(self, content, content_range):
+                super().__init__(content)
+                self.headers = {"Content-Range": content_range}
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            extractor = AudioTranscriptBatchExtractor(
+                "https://www.youtube.com/watch?v=abcdefghijk", temp_dir,
+            )
+            destination = Path(temp_dir) / "audio.m4a"
+            with patch("transcript_extractor.urllib.request.urlopen",
+                       side_effect=[Response(b"ab", "bytes 0-1/4"), Response(b"cd", "bytes 2-3/4")]) as fetch:
+                extractor.download_audio({}, {"url": "https://audio.example/test"}, destination, 4)
+                self.assertEqual(destination.read_bytes(), b"abcd")
+                self.assertEqual([call.args[0].get_header("Range").split("-")[0] for call in fetch.call_args_list],
+                                 ["bytes=0", "bytes=2"])
+
+    def test_qwen_worker_reads_only_completed_txt_and_reports_progress(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            folder = Path(temp_dir)
+            audio_path = folder / "audio.m4a"
+            output = folder / "qwen"
+            output.mkdir()
+            (output / "audio.txt").write_text("Xin chào", encoding="utf-8")
+            progress = []
+            extractor = LoiVietTranscriptBatchExtractor(
+                "https://www.youtube.com/watch?v=abcdefghijk", temp_dir,
+                progress_callback=lambda message, value: progress.append((message, value)),
+            )
+
+            def launched(*args, stdout, **kwargs):
+                stdout.write(b'LOIVIET_EVENT {"stage":"asr","progress":0.5}\n')
+                stdout.flush()
+                return process
+
+            process = MagicMock()
+            process.__enter__.return_value = process
+            process.poll.return_value = process.returncode = 0
+            with patch("shutil.which", return_value="/opt/homebrew/bin/ffmpeg"), \
+                 patch("transcript_extractor.subprocess.Popen", side_effect=launched) as launch:
+                self.assertEqual(extractor.transcribe_audio(audio_path, {}), "Xin chào")
+                self.assertIn("--offline", launch.call_args.args[0])
+                self.assertTrue(launch.call_args.kwargs["start_new_session"])
+                self.assertTrue(any("50%" in message for message, _ in progress))
+
+                process.poll.return_value = process.returncode = 1
+                with self.assertRaisesRegex(RuntimeError, "mã 1"):
+                    extractor.transcribe_audio(audio_path, {})
+
+                process.poll.return_value = None
+                extractor.cancel_event.set()
+                with self.assertRaises(InterruptedError):
+                    extractor.transcribe_audio(audio_path, {})
+                self.assertEqual(launch.call_count, 2)
 
     def test_cached_whisper_model_loads_without_network_lookup(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

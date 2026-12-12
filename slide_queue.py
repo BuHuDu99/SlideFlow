@@ -18,6 +18,7 @@ class SlideQueueJob:
     save_transcript: bool
     cookie_browser: Optional[str] = None
     end_time: Optional[float] = None
+    select_source: bool = False
 
 
 class SequentialSlideQueue:

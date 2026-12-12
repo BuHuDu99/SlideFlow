@@ -1,8 +1,9 @@
 # SlideFlow — Chrome extension
 
 Extension gửi video hoặc playlist YouTube đang mở vào SlideFlow qua Chrome Native
-Messaging. Dữ liệu chỉ đi từ Chrome đến tiến trình cục bộ trên máy; extension không
-đọc cookie, phụ đề hay nội dung trang.
+Messaging. Khi được bấm trên tab hội thảo Ecademy, extension đọc địa chỉ của
+trình phát YouTube đang hiển thị và gửi liên kết YouTube chuẩn đến SlideFlow.
+Chrome Native Messaging chuyển liên kết và tiêu đề trên cùng máy.
 
 ## Cài đặt
 
@@ -34,6 +35,13 @@ Messaging. Dữ liệu chỉ đi từ Chrome đến tiến trình cục bộ tr�
   hàng chờ SlideFlow.
 - Trên trang playlist, bấm biểu tượng để gửi playlist sang SlideFlow và mở danh
   sách chọn video trong ứng dụng.
+- Trên tab hội thảo tại `hoitaimuihongnhi.ecademy.vn`, mở và phát bản ghi YouTube,
+  sau đó bấm **SlideFlow — Gửi video**. SlideFlow sẽ xử lý liên kết YouTube từ
+  hàng chờ và giữ nguyên luồng xác thực YouTube hiện có. Khi có nhiều trình phát,
+  chọn **Xem trên YouTube** trong video cần xử lý rồi bấm tiện ích ở tab YouTube.
+- Để lấy phụ đề từ tab đã đăng nhập, nhấp phải **SlideFlow — Gửi video** và chọn
+  **Lấy phụ đề**. Với trình phát YouTube, xem kết quả trong SlideFlow. Với trình
+  phát Ecademy có phụ đề văn bản, xem tệp trong mục **Tải xuống** của Chrome.
 - Dấu `✓` trên biểu tượng nghĩa là SlideFlow đã nhận; dấu `!` nghĩa là cầu nối chưa
   được cài hoặc ứng dụng cần được mở lại.
 - Nếu trước đây đã cài phiên bản cầu nối nằm trong `SlideFlow.app`, chỉ cần chạy lại

@@ -451,6 +451,50 @@ class OnlineExtractorTests(unittest.TestCase):
             options = OnlineSlideExtractor.youtube_options("chrome")
         self.assertEqual(options["js_runtimes"], {"deno": {"path": "/app/deno"}})
 
+    def test_browser_login_errors_distinguish_missing_profile_permission_and_keychain(self):
+        cases = (
+            (FileNotFoundError("could not find chrome cookies database in /profile"),
+             "Không tìm thấy cơ sở dữ liệu", "Chrome"),
+            (PermissionError("Operation not permitted"), "Full Disk Access", "Chrome"),
+            (PermissionError("Permission denied"), "Full Disk Access", "Chrome"),
+            (RuntimeError("failed to decrypt cookies using Keychain"), "khóa giải mã", "Chrome"),
+            (RuntimeError("failed to load cookies"), "Không nạp được cookie", "Chrome"),
+            (RuntimeError("Sign in to confirm you're not a bot"), "yêu cầu xác nhận", "Chrome"),
+        )
+        for error, expected, browser_name in cases:
+            with self.subTest(error=str(error)):
+                message = OnlineSlideExtractor.browser_login_error("chrome", error)
+                self.assertIn(expected, message)
+                self.assertIn(browser_name, message)
+        message = OnlineSlideExtractor.browser_login_error(
+            "firefox", FileNotFoundError("could not find firefox cookies database"),
+        )
+        self.assertIn("Không tìm thấy cơ sở dữ liệu cookie của Firefox", message)
+
+    def test_wrapped_cookie_permission_failure_has_actionable_message(self):
+        permission_error = PermissionError("Operation not permitted: /private/profile")
+        cookie_error = RuntimeError("failed to load cookies")
+        cookie_error.__context__ = permission_error
+        wrapped_error = yt_dlp.utils.DownloadError("cookie extraction failed")
+        wrapped_error.__cause__ = cookie_error
+        extractor = OnlineSlideExtractor("https://youtu.be/drB9rAWEJC0", "/tmp", cookie_browser="chrome")
+        with patch("online_extractor.yt_dlp.YoutubeDL") as downloader:
+            downloader.return_value.__enter__.return_value.extract_info.side_effect = [
+                yt_dlp.utils.DownloadError("Sign in to confirm you're not a bot"),
+                wrapped_error,
+            ]
+            with self.assertRaisesRegex(RuntimeError, "Full Disk Access") as caught:
+                extractor.extract_youtube_info(extractor.video_url)
+        self.assertIs(caught.exception.__cause__, wrapped_error)
+        self.assertEqual(downloader.call_count, 2)
+        self.assertNotIn("cookiesfrombrowser", downloader.call_args_list[0].args[0])
+        self.assertEqual(downloader.call_args_list[1].args[0]["cookiesfrombrowser"], ("chrome",))
+
+    def test_cookie_diagnostic_handles_context_cycle(self):
+        error = RuntimeError("failed to load cookies")
+        error.__context__ = error
+        self.assertIn("Không nạp được cookie", OnlineSlideExtractor.browser_login_error("chrome", error))
+
     def test_mostly_failed_stream_does_not_create_misleading_one_slide_pdf(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             extractor = MostlyFailingExtractor(
